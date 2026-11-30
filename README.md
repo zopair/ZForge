@@ -277,3 +277,7 @@ Potential enterprise customization areas include identity integration, policy co
 Project authorship and original implementation: **Aly Hussein Zopair (علي حسين زبير ALY HUSSEIN ZOPAIR)**.
 
 ZForge is an independently developed proof of concept. Third-party components, models, libraries, and assets remain subject to their respective licenses and notices. Review the repository's license and provenance records before redistribution or commercial deployment.
+
+---
+
+**Ownership certificate:** [ZOP-2026-020](https://zopair.github.io/product-ownership/certificate.html?no=ZOP-2026-020) — this work is recorded in the public ownership register at <https://zopair.github.io/product-ownership/>.
