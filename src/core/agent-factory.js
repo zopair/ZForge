@@ -16,6 +16,7 @@ export class AgentFactory {
   constructor({ registry } = {}) {
     if (!registry || typeof registry.get !== 'function' || (!(registry instanceof Map) && typeof registry.list !== 'function')) throw new TypeError('registry must provide get and list');
     this.registry = registry;
+    this.proposals = Promise.resolve();
   }
 
   async #save(record) {
@@ -25,6 +26,13 @@ export class AgentFactory {
     }
     if (typeof this.registry.save !== 'function') throw new TypeError('registry must provide save');
     return this.registry.save(record);
+  }
+
+  // A record with a queued save is not visible through get(), so the duplicate
+  // check asks the registry whether the id is committed or reserved.
+  async #exists(id) {
+    if (typeof this.registry.has === 'function') return this.registry.has(id);
+    return Boolean(await this.registry.get(id));
   }
 
   async #get(id) {
@@ -38,21 +46,28 @@ export class AgentFactory {
     const proposed = clone(manifest);
     proposed.status = 'PROPOSED';
     validateAgentManifest(proposed);
-    if (await this.registry.get(proposed.id)) throw new Error(`agent already exists: ${proposed.id}`);
-    const now = new Date().toISOString();
-    const record = {
-      manifest: proposed,
-      authorId,
-      status: 'PROPOSED',
-      testResults: {},
-      review: null,
-      activation: null,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await this.#save(record);
-    return clone(record);
+    // The duplicate check and the save run as one step: a second proposal for the
+    // same id must see the first one's record, not a gap between the two awaits.
+    const proposal = this.proposals.then(async () => {
+      if (await this.#exists(proposed.id)) throw new Error(`agent already exists: ${proposed.id}`);
+      const now = new Date().toISOString();
+      const record = {
+        manifest: proposed,
+        authorId,
+        status: 'PROPOSED',
+        testResults: {},
+        review: null,
+        activation: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await this.#save(record);
+      return clone(record);
+    });
+    this.proposals = proposal.then(() => undefined, () => undefined);
+    return proposal;
   }
+
 
   async recordTestResult({ agentId, testName, status, evidence, recordedBy } = {}) {
     const record = await this.#get(agentId);

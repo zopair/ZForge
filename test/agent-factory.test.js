@@ -95,3 +95,23 @@ test('factory can roll back an active agent and prevents further execution', asy
   assert.equal(retired.status, 'RETIRED');
   await assert.rejects(() => factory.getExecutionProfile('builder-agent'), /independently activated/i);
 });
+
+test('two concurrent proposals for the same id produce one agent', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'zforge-agent-race-'));
+  try {
+    const registry = await new LocalAgentRegistry({ dataDir: root }).initialize();
+    const factory = new AgentFactory({ registry });
+    const results = await Promise.allSettled([
+      factory.proposeAgent({ manifest: manifest(), authorId: 'author-one' }),
+      factory.proposeAgent({ manifest: manifest(), authorId: 'author-two' }),
+    ]);
+    const fulfilled = results.filter(result => result.status === 'fulfilled');
+    const rejected = results.filter(result => result.status === 'rejected');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.match(rejected[0].reason.message, /already exists/);
+    assert.equal((await factory.listAgents()).length, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
