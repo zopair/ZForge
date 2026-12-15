@@ -41,34 +41,29 @@ export class LocalAgentRegistry {
     const id = record?.manifest?.id;
     if (typeof id !== 'string' || !id.trim()) throw new TypeError('agent record requires manifest.id');
     const snapshot = structuredClone(record);
-    const hadPrevious = this.records.has(id);
-    const previous = this.records.get(id);
-    this.records.set(id, snapshot);
+    // Staging, persistence and rollback run inside the queue, so each persisted
+    // snapshot is built from committed state plus this save's own update. A record
+    // another save has staged but not yet persisted can never reach the file, and a
+    // rollback restores the last committed record rather than a pending one.
     const write = this.writeQueue.then(async () => {
+      const hadPrevious = this.records.has(id);
+      const previous = this.records.get(id);
+      this.records.set(id, snapshot);
       const temporary = `${this.filePath}.${randomUUID()}.tmp`;
       try {
         await writeFile(temporary, JSON.stringify(this.list(), null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
         await rename(temporary, this.filePath);
       } catch (error) {
         await rm(temporary, { force: true }).catch(() => {});
+        if (hadPrevious) this.records.set(id, previous);
+        else this.records.delete(id);
         throw error;
       }
+      return this.get(id);
     });
     // The queue must survive a failed write: chain a settled promise, not the
     // rejection, so one failure does not disable persistence for the process.
     this.writeQueue = write.then(() => undefined, () => undefined);
-    try {
-      await write;
-    } catch (error) {
-      // The record was never persisted, so the registry must not claim it. Only
-      // roll back when this snapshot is still the current one, so a concurrent
-      // save of the same id is not clobbered.
-      if (this.records.get(id) === snapshot) {
-        if (hadPrevious) this.records.set(id, previous);
-        else this.records.delete(id);
-      }
-      throw error;
-    }
-    return this.get(id);
+    return write;
   }
 }
