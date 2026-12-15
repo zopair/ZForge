@@ -67,7 +67,7 @@ export class AgentFactory {
     this.proposals = proposal.then(() => undefined, () => undefined);
     return proposal;
   }
-  }
+
 
   async recordTestResult({ agentId, testName, status, evidence, recordedBy } = {}) {
     const record = await this.#get(agentId);
