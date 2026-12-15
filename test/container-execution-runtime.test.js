@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, isAbsolute, join, sep } from 'node:path';
 import { LocalExecutionRuntime } from '../src/runtime/local-execution-runtime.js';
 import { ContainerExecutionRuntime } from '../src/runtime/container-execution-runtime.js';
 
@@ -53,6 +53,38 @@ test('container runtime applies per-agent CPU and memory ceilings below global d
   };
   const runtime = new ContainerExecutionRuntime({ hostRuntime, cpuLimit: 4, memoryLimit: '8g' });
   await runtime.execute({ workspaceId: 'ws-limits', command: 'node', args: ['--version'], resourceLimits: { cpu: 0.5, memoryMb: 512 } });
+
+test('container engine runs with a host-owned home and temp directory, never the workspace', async () => {
+  let invocation;
+  const workspacePath = '/tmp/zforge-workspaces/ws-engine';
+  const hostRuntime = {
+    getWorkspacePath: async () => workspacePath,
+    execute: async input => { invocation = input; return { exitCode: 0 }; },
+  };
+  const runtime = new ContainerExecutionRuntime({ hostRuntime });
+  try {
+    await runtime.execute({ workspaceId: 'ws-engine', command: 'node', args: ['--version'] });
+    const env = invocation.env;
+    assert.ok(env && typeof env === 'object', 'the engine must be launched with an explicit environment');
+    for (const key of ['HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME']) {
+      assert.ok(isAbsolute(env[key]), `${key} must be an absolute path`);
+      assert.notEqual(env[key], workspacePath, `${key} must not be the workspace`);
+      assert.ok(!env[key].startsWith(workspacePath + sep), `${key} must not be inside the workspace`);
+    }
+    for (const entry of env.PATH.split(delimiter)) {
+      assert.ok(isAbsolute(entry), 'PATH entries must be absolute so the workspace cannot shadow the engine');
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('container runtime refuses an engine home inside the workspace', async () => {
+  const workspacePath = '/tmp/zforge-workspaces/ws-home';
+  const hostRuntime = { getWorkspacePath: async () => workspacePath, execute: async () => ({ exitCode: 0 }) };
+  const runtime = new ContainerExecutionRuntime({ hostRuntime, engineHomeDir: join(workspacePath, 'engine-home') });
+  await assert.rejects(() => runtime.execute({ workspaceId: 'ws-home', command: 'node' }), /outside the workspace/i);
+});
   const args = invocation.args;
   assert.equal(args[args.indexOf('--cpus') + 1], '0.5');
   assert.equal(args[args.indexOf('--memory') + 1], '512m');
