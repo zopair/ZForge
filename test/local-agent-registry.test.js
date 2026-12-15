@@ -59,6 +59,29 @@ test('overlapping failed saves restore the last committed record, not another fa
   });
 });
 
+test('a queued save reserves its id until it settles', async () => {
+  await withDataDir(async (root) => {
+    const registry = await new LocalAgentRegistry({ dataDir: root }).initialize();
+    const pending = registry.save(record('agent-one'));
+    assert.equal(registry.has('agent-one'), true);
+    assert.equal(registry.get('agent-one'), null);
+    await pending;
+    assert.equal(registry.has('agent-one'), true);
+    assert.equal(registry.get('agent-one').manifest.id, 'agent-one');
+  });
+});
+
+test('a failed save releases its reservation', async () => {
+  await withDataDir(async (root) => {
+    const registry = await new LocalAgentRegistry({ dataDir: root }).initialize();
+    await registry.save(record('agent-one'));
+    await breakPersistence(root);
+    await assert.rejects(registry.save(record('agent-two')));
+    assert.equal(registry.has('agent-two'), false);
+    assert.equal(registry.has('agent-one'), true);
+  });
+});
+
 test('a failed write rejects only that save and leaves the registry truthful', async () => {
   await withDataDir(async (root) => {
     const registry = await new LocalAgentRegistry({ dataDir: root }).initialize();
