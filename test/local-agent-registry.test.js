@@ -29,6 +29,36 @@ async function repairPersistence(dataDir) {
   await rm(join(dataDir, 'agents.json'), { recursive: true, force: true });
 }
 
+// Overlapping saves must not contaminate each other's snapshots (CodeRabbit review on #59).
+
+test('a queued save is not visible until its own write runs', async () => {
+  await withDataDir(async (root) => {
+    const registry = await new LocalAgentRegistry({ dataDir: root }).initialize();
+    await registry.save(record('agent-one'));
+    const pending = registry.save(record('agent-two'));
+    assert.equal(registry.get('agent-two'), null);
+    assert.deepEqual(registry.list().map(item => item.manifest.id), ['agent-one']);
+    await pending;
+    assert.equal(registry.get('agent-two').manifest.id, 'agent-two');
+    const persisted = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')).map(item => item.manifest.id);
+    assert.deepEqual(persisted, ['agent-one', 'agent-two']);
+  });
+});
+
+test('overlapping failed saves restore the last committed record, not another failed snapshot', async () => {
+  await withDataDir(async (root) => {
+    const registry = await new LocalAgentRegistry({ dataDir: root }).initialize();
+    await registry.save(record('agent-one', { status: 'proposed' }));
+    await breakPersistence(root);
+    const first = registry.save(record('agent-one', { status: 'active' }));
+    const second = registry.save(record('agent-one', { status: 'archived' }));
+    await assert.rejects(first);
+    await assert.rejects(second);
+    assert.equal(registry.get('agent-one').status, 'proposed');
+    assert.deepEqual(registry.list().map(item => item.manifest.id), ['agent-one']);
+  });
+});
+
 test('a failed write rejects only that save and leaves the registry truthful', async () => {
   await withDataDir(async (root) => {
     const registry = await new LocalAgentRegistry({ dataDir: root }).initialize();
