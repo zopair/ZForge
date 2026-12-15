@@ -1,7 +1,16 @@
-import { posix } from 'node:path';
+import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, isAbsolute, join, posix, resolve, sep } from 'node:path';
 
 const ENGINES = new Set(['podman', 'docker']);
 const NETWORKS = new Set(['bridge', 'none']);
+
+// The engine is a host program. Its PATH must never include a relative or empty
+// entry, or a binary the project wrote could be resolved instead of the engine.
+function sanitizedPath(value) {
+  const entries = String(value ?? '').split(delimiter).filter(entry => isAbsolute(entry));
+  return entries.length ? entries.join(delimiter) : '/usr/local/bin:/usr/bin:/bin';
+}
 
 function memoryLimitMb(value) {
   const amount = Number.parseInt(value, 10);
@@ -19,6 +28,7 @@ export class ContainerExecutionRuntime {
     memoryLimit = '4g',
     pidsLimit = 256,
     tmpfsSize = '512m',
+    engineHomeDir = null,
   } = {}) {
     if (!hostRuntime || typeof hostRuntime.getWorkspacePath !== 'function' || typeof hostRuntime.execute !== 'function') {
       throw new TypeError('hostRuntime must provide getWorkspacePath and execute');
@@ -30,6 +40,9 @@ export class ContainerExecutionRuntime {
     if (typeof memoryLimit !== 'string' || !/^\d+[kmg]$/i.test(memoryLimit)) throw new TypeError('memoryLimit must use k, m or g units');
     if (!Number.isInteger(pidsLimit) || pidsLimit < 16 || pidsLimit > 65536) throw new RangeError('pidsLimit must be between 16 and 65536');
     if (typeof tmpfsSize !== 'string' || !/^\d+[kmg]$/i.test(tmpfsSize)) throw new TypeError('tmpfsSize must use k, m or g units');
+    if (engineHomeDir !== null && (typeof engineHomeDir !== 'string' || !isAbsolute(engineHomeDir))) {
+      throw new TypeError('engineHomeDir must be an absolute path outside the workspace');
+    }
     this.hostRuntime = hostRuntime;
     this.engine = engine;
     this.image = image;
@@ -38,6 +51,36 @@ export class ContainerExecutionRuntime {
     this.memoryLimit = memoryLimit;
     this.pidsLimit = pidsLimit;
     this.tmpfsSize = tmpfsSize;
+    this.engineHomeDir = engineHomeDir === null ? null : resolve(engineHomeDir);
+    this.createdEngineHomeDir = null;
+  }
+
+  // The container engine reads its own configuration from HOME, TMPDIR and the XDG
+  // directories. Those must be a host-owned location the executed project cannot
+  // write to, never the workspace: a project that can write $HOME/.docker/config.json
+  // can name a credential helper, and the engine then runs that binary on the host
+  // as this user.
+  async #engineHome() {
+    if (this.engineHomeDir !== null) {
+      await mkdir(this.engineHomeDir, { recursive: true, mode: 0o700 });
+      return this.engineHomeDir;
+    }
+    if (this.createdEngineHomeDir === null) {
+      this.createdEngineHomeDir = await mkdtemp(join(tmpdir(), 'zforge-engine-home-'));
+      await chmod(this.createdEngineHomeDir, 0o700);
+    }
+    return this.createdEngineHomeDir;
+  }
+
+  #engineEnv(engineHome) {
+    return {
+      HOME: engineHome,
+      TMPDIR: engineHome,
+      XDG_CONFIG_HOME: join(engineHome, 'config'),
+      XDG_CACHE_HOME: join(engineHome, 'cache'),
+      XDG_DATA_HOME: join(engineHome, 'data'),
+      PATH: sanitizedPath(process.env.PATH),
+    };
   }
 
   async initialize() {
@@ -51,7 +94,13 @@ export class ContainerExecutionRuntime {
   readBuffer(input) { return this.hostRuntime.readBuffer(input); }
   writeFile(input) { return this.hostRuntime.writeFile(input); }
   listFiles(input) { return this.hostRuntime.listFiles(input); }
-  close() { return this.hostRuntime.close?.(); }
+  async close() {
+    if (this.createdEngineHomeDir !== null) {
+      await rm(this.createdEngineHomeDir, { recursive: true, force: true });
+      this.createdEngineHomeDir = null;
+    }
+    return this.hostRuntime.close?.();
+  }
 
   async execute({ workspaceId, command, args = [], cwd = '.', env = {}, timeoutMs, resourceLimits = null } = {}) {
     if (typeof command !== 'string' || !command.trim()) throw new TypeError('command is required');
@@ -63,6 +112,10 @@ export class ContainerExecutionRuntime {
       throw new TypeError('env must be a string-valued environment object');
     }
     const workspacePath = await this.hostRuntime.getWorkspacePath({ workspaceId });
+    const engineHome = await this.#engineHome();
+    if (engineHome === workspacePath || engineHome.startsWith(workspacePath + sep)) {
+      throw new TypeError('engine home must be outside the workspace');
+    }
     const cpuLimit = Number.isFinite(resourceLimits?.cpu) ? Math.min(this.cpuLimit, resourceLimits.cpu) : this.cpuLimit;
     const globalMemoryMb = memoryLimitMb(this.memoryLimit);
     const memoryMb = Number.isFinite(resourceLimits?.memoryMb) ? Math.max(1, Math.min(globalMemoryMb, resourceLimits.memoryMb)) : globalMemoryMb;
@@ -87,6 +140,13 @@ export class ContainerExecutionRuntime {
     }
     for (const [key, value] of Object.entries(env)) argsForEngine.push('--env', `${key}=${value}`);
     argsForEngine.push(this.image, command, ...args);
-    return this.hostRuntime.execute({ workspaceId, command: this.engine, args: argsForEngine, timeoutMs, cwd: '.' });
+    return this.hostRuntime.execute({
+      workspaceId,
+      command: this.engine,
+      args: argsForEngine,
+      timeoutMs,
+      cwd: '.',
+      env: this.#engineEnv(engineHome),
+    });
   }
 }
