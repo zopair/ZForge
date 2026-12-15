@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join, sep } from 'node:path';
 import { LocalExecutionRuntime } from '../src/runtime/local-execution-runtime.js';
@@ -86,8 +86,67 @@ test('container engine runs with a host-owned home and temp directory, never the
 });
 
 test('container runtime refuses an engine home inside the workspace', async () => {
-  const workspacePath = '/tmp/zforge-workspaces/ws-home';
+  const workspacePath = await mkdtemp(join(tmpdir(), 'zforge-ws-home-'));
+  const engineHomeDir = join(workspacePath, 'engine-home');
   const hostRuntime = { getWorkspacePath: async () => workspacePath, execute: async () => ({ exitCode: 0 }) };
-  const runtime = new ContainerExecutionRuntime({ hostRuntime, engineHomeDir: join(workspacePath, 'engine-home') });
-  await assert.rejects(() => runtime.execute({ workspaceId: 'ws-home', command: 'node' }), /outside the workspace/i);
+  const runtime = new ContainerExecutionRuntime({ hostRuntime, engineHomeDir });
+  try {
+    await assert.rejects(() => runtime.execute({ workspaceId: 'ws-home', command: 'node' }), /outside the workspace/i);
+    await assert.rejects(() => stat(engineHomeDir), { code: 'ENOENT' }, 'a rejected engine home must not be created');
+  } finally {
+    await runtime.close();
+    await rm(workspacePath, { recursive: true, force: true });
+  }
+});
+
+test('container runtime refuses an engine home that resolves into the workspace through a symlink', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'zforge-ws-alias-'));
+  const workspacePath = join(root, 'ws');
+  await mkdir(workspacePath, { recursive: true });
+  const aliasPath = join(root, 'alias');
+  await symlink(workspacePath, aliasPath, 'dir');
+  const hostRuntime = { getWorkspacePath: async () => workspacePath, execute: async () => ({ exitCode: 0 }) };
+  const runtime = new ContainerExecutionRuntime({ hostRuntime, engineHomeDir: aliasPath });
+  try {
+    await assert.rejects(() => runtime.execute({ workspaceId: 'ws-alias', command: 'node' }), /outside the workspace/i);
+    await assert.rejects(() => stat(join(workspacePath, 'engine-home')), { code: 'ENOENT' }, 'nothing may be created inside the workspace');
+  } finally {
+    await runtime.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('container runtime shares one engine home across concurrent first executions', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'zforge-engine-race-'));
+  const workspacePath = join(root, 'ws');
+  const engineTmp = join(root, 'tmp');
+  await mkdir(workspacePath, { recursive: true });
+  await mkdir(engineTmp, { recursive: true });
+  const previousTmp = process.env.TMPDIR;
+  process.env.TMPDIR = engineTmp;
+  const homes = [];
+  const hostRuntime = {
+    getWorkspacePath: async () => workspacePath,
+    execute: async input => {
+      homes.push(input.env.HOME);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return { exitCode: 0 };
+    },
+  };
+  const runtime = new ContainerExecutionRuntime({ hostRuntime });
+  try {
+    await Promise.all([
+      runtime.execute({ workspaceId: 'ws-a', command: 'node' }),
+      runtime.execute({ workspaceId: 'ws-b', command: 'node' }),
+    ]);
+    assert.equal(homes.length, 2);
+    const created = (await readdir(engineTmp)).filter(name => name.startsWith('zforge-engine-home-'));
+    assert.equal(created.length, 1, 'concurrent executions must create exactly one engine home');
+    assert.equal(homes[0], homes[1], 'concurrent executions must share one engine home');
+    await runtime.close();
+    assert.deepEqual(await readdir(engineTmp), [], 'close must remove the engine home it created');
+  } finally {
+    process.env.TMPDIR = previousTmp;
+    await rm(root, { recursive: true, force: true });
+  }
 });
