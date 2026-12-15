@@ -1,4 +1,4 @@
-import { mkdir, lstat, readFile, writeFile, rename } from 'node:fs/promises';
+import { mkdir, lstat, readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { resolve, join } from 'node:path';
 
@@ -40,13 +40,35 @@ export class LocalAgentRegistry {
   async save(record) {
     const id = record?.manifest?.id;
     if (typeof id !== 'string' || !id.trim()) throw new TypeError('agent record requires manifest.id');
-    this.records.set(id, structuredClone(record));
-    this.writeQueue = this.writeQueue.then(async () => {
+    const snapshot = structuredClone(record);
+    const hadPrevious = this.records.has(id);
+    const previous = this.records.get(id);
+    this.records.set(id, snapshot);
+    const write = this.writeQueue.then(async () => {
       const temporary = `${this.filePath}.${randomUUID()}.tmp`;
-      await writeFile(temporary, JSON.stringify(this.list(), null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      await rename(temporary, this.filePath);
+      try {
+        await writeFile(temporary, JSON.stringify(this.list(), null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        await rename(temporary, this.filePath);
+      } catch (error) {
+        await rm(temporary, { force: true }).catch(() => {});
+        throw error;
+      }
     });
-    await this.writeQueue;
+    // The queue must survive a failed write: chain a settled promise, not the
+    // rejection, so one failure does not disable persistence for the process.
+    this.writeQueue = write.then(() => undefined, () => undefined);
+    try {
+      await write;
+    } catch (error) {
+      // The record was never persisted, so the registry must not claim it. Only
+      // roll back when this snapshot is still the current one, so a concurrent
+      // save of the same id is not clobbered.
+      if (this.records.get(id) === snapshot) {
+        if (hadPrevious) this.records.set(id, previous);
+        else this.records.delete(id);
+      }
+      throw error;
+    }
     return this.get(id);
   }
 }
