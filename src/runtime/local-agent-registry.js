@@ -8,6 +8,7 @@ export class LocalAgentRegistry {
     this.dataDir = resolve(dataDir);
     this.filePath = join(this.dataDir, 'agents.json');
     this.records = new Map();
+    this.pending = new Map();
     this.writeQueue = Promise.resolve();
   }
 
@@ -28,6 +29,13 @@ export class LocalAgentRegistry {
     return this;
   }
 
+  // True when the id is committed or has a queued save waiting behind the write
+  // queue. Callers that must not create a duplicate use this instead of get(),
+  // which only reports committed records.
+  has(id) {
+    return this.records.has(id) || this.pending.has(id);
+  }
+
   get(id) {
     const record = this.records.get(id);
     return record ? structuredClone(record) : null;
@@ -41,6 +49,7 @@ export class LocalAgentRegistry {
     const id = record?.manifest?.id;
     if (typeof id !== 'string' || !id.trim()) throw new TypeError('agent record requires manifest.id');
     const snapshot = structuredClone(record);
+    this.pending.set(id, (this.pending.get(id) ?? 0) + 1);
     // Staging, persistence and rollback run inside the queue, so each persisted
     // snapshot is built from committed state plus this save's own update. A record
     // another save has staged but not yet persisted can never reach the file, and a
@@ -64,6 +73,12 @@ export class LocalAgentRegistry {
     // The queue must survive a failed write: chain a settled promise, not the
     // rejection, so one failure does not disable persistence for the process.
     this.writeQueue = write.then(() => undefined, () => undefined);
-    return write;
+    try {
+      return await write;
+    } finally {
+      const remaining = (this.pending.get(id) ?? 1) - 1;
+      if (remaining > 0) this.pending.set(id, remaining);
+      else this.pending.delete(id);
+    }
   }
 }
