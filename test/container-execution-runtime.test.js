@@ -54,6 +54,12 @@ test('container runtime applies per-agent CPU and memory ceilings below global d
   const runtime = new ContainerExecutionRuntime({ hostRuntime, cpuLimit: 4, memoryLimit: '8g' });
   await runtime.execute({ workspaceId: 'ws-limits', command: 'node', args: ['--version'], resourceLimits: { cpu: 0.5, memoryMb: 512 } });
 
+
+  const args = invocation.args;
+  assert.equal(args[args.indexOf('--cpus') + 1], '0.5');
+  assert.equal(args[args.indexOf('--memory') + 1], '512m');
+});
+
 test('container engine runs with a host-owned home and temp directory, never the workspace', async () => {
   let invocation;
   const workspacePath = '/tmp/zforge-workspaces/ws-engine';
@@ -84,8 +90,4 @@ test('container runtime refuses an engine home inside the workspace', async () =
   const hostRuntime = { getWorkspacePath: async () => workspacePath, execute: async () => ({ exitCode: 0 }) };
   const runtime = new ContainerExecutionRuntime({ hostRuntime, engineHomeDir: join(workspacePath, 'engine-home') });
   await assert.rejects(() => runtime.execute({ workspaceId: 'ws-home', command: 'node' }), /outside the workspace/i);
-});
-  const args = invocation.args;
-  assert.equal(args[args.indexOf('--cpus') + 1], '0.5');
-  assert.equal(args[args.indexOf('--memory') + 1], '512m');
 });
