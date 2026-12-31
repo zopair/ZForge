@@ -1,7 +1,7 @@
 # 📊 Daily Research Brief
 
-- **Generated:** 2026-12-30 09:25:46 UTC
-- **Reporting window:** 2026-12-29 09:25:46 UTC — 2026-12-30 09:25:46 UTC
+- **Generated:** 2026-12-31 09:30:47 UTC
+- **Reporting window:** 2026-12-30 09:30:47 UTC — 2026-12-31 09:30:47 UTC
 
 ## Executive Summary
 
